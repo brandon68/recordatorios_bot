@@ -53,13 +53,53 @@ CSV_FILE = "/data/clientes.csv"
 
     # Nuevos estados para stock interactivo
     STOCK_SERVICIO,
-    STOCK_CUENTAS
+    STOCK_CUENTAS,
 
-) = range(16)
+    # Estados para venta directa desde stock con un clic
+    VENTA_STOCK_CLIENTE,
+    VENTA_STOCK_DIAS
+
+) = range(18)
 
 # Datos temporales de la conversación
 datos_cliente = {}
 datos_stock = {}
+datos_venta_stock = {}
+
+# =========================
+# RESTRICCIÓN DE ACCESO POR CHAT_ID
+# =========================
+
+def es_chat_autorizado(update: Update) -> bool:
+    chat = update.effective_chat
+    if not chat:
+        return False
+    return int(chat.id) == int(CHAT_ID)
+
+async def bloquear_no_autorizado(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.callback_query:
+        try:
+            await update.callback_query.answer("Acceso restringido.", show_alert=False)
+        except Exception:
+            pass
+
+def formatear_mensaje_cliente(factura, nombre, fecha, dias, servicio, cuenta):
+    fecha_inicio = str(fecha)
+    try:
+        dias_num = int(dias)
+        fecha_venc = (pd.Timestamp(fecha_inicio) + pd.Timedelta(days=dias_num)).strftime("%Y-%m-%d")
+    except Exception:
+        fecha_venc = "N/A"
+
+    return (
+        "📋 MENSAJE PARA EL CLIENTE\n\n"
+        f"🧾 Factura: {factura}\n"
+        f"📺 Servicio: {servicio}\n"
+        f"🔑 Cuenta: {cuenta}\n"
+        f"📅 Inicio: {fecha_inicio}\n"
+        f"⏳ Duración: {dias} días\n"
+        f"📆 Vencimiento: {fecha_venc}"
+    )
 
 # =========================
 # CREAR CSV SI NO EXISTE
@@ -353,9 +393,161 @@ async def vender_stock(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"📅 **Inicio:** {fecha_hoy}",
             parse_mode="Markdown"
         )
+        await update.message.reply_text(
+            formatear_mensaje_cliente(
+                factura=factura,
+                nombre=cliente,
+                fecha=fecha_hoy,
+                dias=dias,
+                servicio=row_stock["Servicio"],
+                cuenta=row_stock["Cuenta"]
+            )
+        )
 
     except Exception as e:
         await update.message.reply_text(f"❌ Error al procesar la venta: {e}")
+
+# =========================
+# VENTA CON UN CLIC DESDE STOCK
+# =========================
+
+async def iniciar_venta_stock_clic(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+
+    id_stock = query.data.replace("vender_stk_", "", 1).strip()
+    df_stock = leer_stock()
+    disponibles = df_stock[
+        (df_stock["ID_Stock"].astype(str).str.strip() == id_stock)
+        & (df_stock["Estado"] == "Disponible")
+    ]
+
+    if disponibles.empty:
+        await query.message.reply_text("❌ Esa cuenta ya no está disponible en el stock.")
+        return ConversationHandler.END
+
+    fila = disponibles.iloc[0]
+    datos_venta_stock.clear()
+    datos_venta_stock["id_stock"] = str(fila["ID_Stock"]).strip()
+    datos_venta_stock["servicio"] = str(fila["Servicio"]).strip()
+    datos_venta_stock["cuenta"] = str(fila["Cuenta"]).strip()
+
+    await query.message.reply_text(
+        f"🛒 Vender {datos_venta_stock['id_stock']} ({datos_venta_stock['servicio']})\n"
+        f"🔑 Cuenta: {datos_venta_stock['cuenta']}\n\n"
+        "👤 Escribe el nombre del cliente:"
+    )
+    return VENTA_STOCK_CLIENTE
+
+async def recibir_cliente_venta_stock(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    cliente = update.message.text.strip()
+    if not cliente:
+        await update.message.reply_text("❌ Escribe un nombre de cliente válido.")
+        return VENTA_STOCK_CLIENTE
+
+    datos_venta_stock["cliente"] = cliente
+    teclado_dias = [
+        [
+            InlineKeyboardButton("15 días", callback_data="vsdias_15"),
+            InlineKeyboardButton("30 días", callback_data="vsdias_30"),
+        ],
+        [
+            InlineKeyboardButton("60 días", callback_data="vsdias_60"),
+            InlineKeyboardButton("90 días", callback_data="vsdias_90"),
+        ]
+    ]
+    await update.message.reply_text(
+        "⏳ Escribe la cantidad de días o elige una opción:",
+        reply_markup=InlineKeyboardMarkup(teclado_dias)
+    )
+    return VENTA_STOCK_DIAS
+
+async def _completar_venta_stock_clic(reply_func, dias: int):
+    id_stock = datos_venta_stock.get("id_stock")
+    cliente = datos_venta_stock.get("cliente")
+    servicio = datos_venta_stock.get("servicio")
+    cuenta = datos_venta_stock.get("cuenta")
+
+    if not id_stock or not cliente:
+        await reply_func("❌ No hay una venta de stock en curso. Vuelve a empezar con /start.")
+        datos_venta_stock.clear()
+        return ConversationHandler.END
+
+    df_stock = leer_stock()
+    indice = df_stock[
+        (df_stock["ID_Stock"].astype(str).str.strip() == id_stock)
+        & (df_stock["Estado"] == "Disponible")
+    ].index
+
+    if len(indice) == 0:
+        await reply_func("❌ Esa cuenta ya no está disponible en el stock.")
+        datos_venta_stock.clear()
+        return ConversationHandler.END
+
+    i = indice[0]
+    factura = generar_factura()
+    fecha_hoy = datetime.now(ZoneInfo("America/Mexico_City")).strftime("%Y-%m-%d")
+
+    guardar_cliente(
+        factura=factura,
+        nombre=cliente,
+        fecha=fecha_hoy,
+        dias=dias,
+        servicio=servicio,
+        cuenta=cuenta
+    )
+
+    df_stock = leer_stock()
+    idx_vendido = df_stock[df_stock["ID_Stock"].astype(str).str.strip() == id_stock].index
+    if len(idx_vendido) > 0:
+        df_stock.at[idx_vendido[0], "Estado"] = "Vendido"
+        df_stock.to_csv(STOCK_CSV, index=False, encoding="utf-8-sig")
+    limpiar_stock_cuentas_activas()
+
+    await reply_func(
+        "🎉 ¡VENTA REGISTRADA EXITOSAMENTE!\n\n"
+        f"🧾 Factura: {factura}\n"
+        f"👤 Cliente: {cliente}\n"
+        f"📺 Servicio: {servicio}\n"
+        f"🔑 Cuenta/Clave: {cuenta}\n"
+        f"⏳ Días contratados: {dias}\n"
+        f"📅 Inicio: {fecha_hoy}"
+    )
+    await reply_func(
+        formatear_mensaje_cliente(
+            factura=factura,
+            nombre=cliente,
+            fecha=fecha_hoy,
+            dias=dias,
+            servicio=servicio,
+            cuenta=cuenta
+        )
+    )
+
+    datos_venta_stock.clear()
+    return ConversationHandler.END
+
+async def recibir_dias_venta_stock_texto(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        dias = int(update.message.text.strip())
+        if dias <= 0:
+            raise ValueError
+    except ValueError:
+        await update.message.reply_text("❌ Escribe solamente un número de días válido (ejemplo: 30).")
+        return VENTA_STOCK_DIAS
+
+    return await _completar_venta_stock_clic(update.message.reply_text, dias)
+
+async def recibir_dias_venta_stock_boton(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    try:
+        dias = int(query.data.replace("vsdias_", "", 1))
+    except ValueError:
+        await query.message.reply_text("❌ Cantidad de días inválida.")
+        return VENTA_STOCK_DIAS
+
+    return await _completar_venta_stock_clic(query.message.reply_text, dias)
 
 # =========================
 # FLUJO INTERACTIVO DE STOCK MASIVO
@@ -793,6 +985,16 @@ async def agregar(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"🧾 {factura}\n"
             f"👤 {nombre}"
         )
+        await update.message.reply_text(
+            formatear_mensaje_cliente(
+                factura=factura,
+                nombre=nombre,
+                fecha=fecha,
+                dias=dias,
+                servicio=servicio,
+                cuenta=cuenta
+            )
+        )
 
     except Exception as e:
 
@@ -1045,6 +1247,16 @@ async def confirmar_cliente(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"🧾 {datos_cliente['factura']}"
 
         )
+        await query.message.reply_text(
+            formatear_mensaje_cliente(
+                factura=datos_cliente["factura"],
+                nombre=datos_cliente["nombre"],
+                fecha=datos_cliente["fecha"],
+                dias=datos_cliente["dias"],
+                servicio=datos_cliente["servicio"],
+                cuenta=datos_cliente["cuenta"]
+            )
+        )
 
 
         datos_cliente.clear()
@@ -1084,7 +1296,7 @@ async def eliminar(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    codigo = context.args[0]
+    codigo = " ".join(context.args).strip()
 
     # Si es del stock (empieza con STK)
     if codigo.upper().startswith("STK"):
@@ -1093,19 +1305,23 @@ async def eliminar(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("❌ El archivo de stock está vacío.")
             return
 
-        nuevo_df_stock = df_stock[df_stock["ID_Stock"] != codigo]
+        nuevo_df_stock = df_stock[df_stock["ID_Stock"].astype(str).str.strip().str.upper() != codigo.upper()]
 
         if len(df_stock) == len(nuevo_df_stock):
             await update.message.reply_text(f"❌ ID de stock no encontrado: {codigo}")
             return
 
         nuevo_df_stock.to_csv(STOCK_CSV, index=False, encoding="utf-8-sig")
-        await update.message.reply_text(f"🗑 **Stock eliminado con éxito:** `{codigo}`", parse_mode="Markdown")
+        await update.message.reply_text(f"🗑 Stock eliminado con éxito: {codigo}")
         return
 
     # Si es un cliente normal (Factura)
     df = leer_datos()
-    nuevo_df = df[df["Factura"] != codigo]
+    if df.empty:
+        await update.message.reply_text(f"❌ Factura no encontrada: {codigo}")
+        return
+
+    nuevo_df = df[df["Factura"].astype(str).str.strip().str.upper() != codigo.upper()]
 
     if len(df) == len(nuevo_df):
         await update.message.reply_text(f"❌ Factura no encontrada: {codigo}")
@@ -1127,8 +1343,7 @@ async def eliminar(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
     await update.message.reply_text(
-        f"🗑 **Cliente eliminado:** {codigo}",
-        parse_mode="Markdown"
+        f"🗑 Cliente eliminado: {codigo}"
     )
 
 # =========================
@@ -1850,25 +2065,20 @@ async def botones(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         titulo_servicio = str(disponibles["Servicio"].iloc[0]).strip().upper()
-        mensaje = f"📦 **STOCK DE: {titulo_servicio}** 📦\n\n"
-        
-        for _, row in disponibles.iterrows():
-            texto_item = (
-                f"🆔 `{row['ID_Stock']}`\n"
-                f"🔑 **Cuenta/Clave:** `{row['Cuenta']}`\n"
-                f"📅 **Ingreso:** {row['Fecha_Ingreso']}\n"
-                f"-----------------------------\n"
-            )
-            
-            if len(mensaje) + len(texto_item) > 3500:
-                await query.message.reply_text(mensaje, parse_mode="Markdown")
-                mensaje = ""
-                
-            mensaje += texto_item
+        await query.edit_message_text(f"📦 STOCK DE: {titulo_servicio} 📦")
 
-        if mensaje:
-            await query.edit_message_text(mensaje, parse_mode="Markdown")
-            
+        for _, row in disponibles.iterrows():
+            id_stk = str(row["ID_Stock"]).strip()
+            texto_item = (
+                f"🆔 {id_stk}\n"
+                f"🔑 Cuenta/Clave: {row['Cuenta']}\n"
+                f"📅 Ingreso: {row['Fecha_Ingreso']}"
+            )
+            boton_vender = InlineKeyboardMarkup([
+                [InlineKeyboardButton("🛒 Vender esta cuenta", callback_data=f"vender_stk_{id_stk}")]
+            ])
+            await query.message.reply_text(texto_item, reply_markup=boton_vender)
+
         return
 
     if opcion == "menu_add_stock":
@@ -1982,6 +2192,18 @@ app = (
     .build()
 )
 
+class _ChatAutorizadoFilter(filters.MessageFilter):
+    def filter(self, message):
+        return bool(message.chat and int(message.chat.id) == int(CHAT_ID))
+
+class _CallbackAutorizadoFilter(filters.UpdateFilter):
+    def filter(self, update):
+        chat = update.effective_chat
+        return bool(chat and int(chat.id) == int(CHAT_ID))
+
+_chat_auth_filter = _ChatAutorizadoFilter()
+_cb_auth_filter = _CallbackAutorizadoFilter()
+
 job_queue = app.job_queue
 
 job_queue.run_daily(
@@ -2007,7 +2229,7 @@ conv_agregar = ConversationHandler(
 
         NOMBRE:[
             MessageHandler(
-                filters.TEXT & ~filters.COMMAND,
+                _chat_auth_filter & filters.TEXT & ~filters.COMMAND,
                 recibir_nombre
             )
         ],
@@ -2015,7 +2237,7 @@ conv_agregar = ConversationHandler(
 
         SERVICIO:[
             MessageHandler(
-                filters.TEXT & ~filters.COMMAND,
+                _chat_auth_filter & filters.TEXT & ~filters.COMMAND,
                 recibir_servicio
             )
         ],
@@ -2023,7 +2245,7 @@ conv_agregar = ConversationHandler(
 
         CUENTA:[
             MessageHandler(
-                filters.TEXT & ~filters.COMMAND,
+                _chat_auth_filter & filters.TEXT & ~filters.COMMAND,
                 recibir_cuenta
             )
         ],
@@ -2031,7 +2253,7 @@ conv_agregar = ConversationHandler(
 
         DIAS:[
             MessageHandler(
-                filters.TEXT & ~filters.COMMAND,
+                _chat_auth_filter & filters.TEXT & ~filters.COMMAND,
                 recibir_dias
             )
         ],
@@ -2039,7 +2261,7 @@ conv_agregar = ConversationHandler(
 
         FECHA:[
             MessageHandler(
-                filters.TEXT & ~filters.COMMAND,
+                _chat_auth_filter & filters.TEXT & ~filters.COMMAND,
                 recibir_fecha
             ),
 
@@ -2080,7 +2302,7 @@ conv_modificar = ConversationHandler(
         MOD_NOMBRE: [
 
             MessageHandler(
-                filters.TEXT & ~filters.COMMAND,
+                _chat_auth_filter & filters.TEXT & ~filters.COMMAND,
                 recibir_nombre_modificar
             )
 
@@ -2107,7 +2329,7 @@ conv_modificar = ConversationHandler(
         MOD_DIAS: [
 
             MessageHandler(
-                filters.TEXT & ~filters.COMMAND,
+                _chat_auth_filter & filters.TEXT & ~filters.COMMAND,
                 recibir_dias_modificar
             )
 
@@ -2116,7 +2338,7 @@ conv_modificar = ConversationHandler(
         MOD_CUENTA: [
 
             MessageHandler(
-                filters.TEXT & ~filters.COMMAND,
+                _chat_auth_filter & filters.TEXT & ~filters.COMMAND,
                 recibir_cuenta_modificar
             )
 
@@ -2125,7 +2347,7 @@ conv_modificar = ConversationHandler(
         MOD_FECHA: [
 
             MessageHandler(
-                filters.TEXT & ~filters.COMMAND,
+                _chat_auth_filter & filters.TEXT & ~filters.COMMAND,
                 recibir_fecha_modificar
             )
 
@@ -2134,7 +2356,7 @@ conv_modificar = ConversationHandler(
         MOD_SERVICIO: [
 
             MessageHandler(
-                filters.TEXT & ~filters.COMMAND,
+                _chat_auth_filter & filters.TEXT & ~filters.COMMAND,
                 recibir_servicio_modificar
             )
 
@@ -2143,7 +2365,7 @@ conv_modificar = ConversationHandler(
         MOD_CLIENTE: [
 
             MessageHandler(
-                filters.TEXT & ~filters.COMMAND,
+                _chat_auth_filter & filters.TEXT & ~filters.COMMAND,
                 recibir_cliente_modificar
             )
 
@@ -2166,13 +2388,13 @@ conv_stock = ConversationHandler(
     states={
         STOCK_SERVICIO: [
             MessageHandler(
-                filters.TEXT & ~filters.COMMAND,
+                _chat_auth_filter & filters.TEXT & ~filters.COMMAND,
                 recibir_servicio_stock
             )
         ],
         STOCK_CUENTAS: [
             MessageHandler(
-                filters.TEXT & ~filters.COMMAND,
+                _chat_auth_filter & filters.TEXT & ~filters.COMMAND,
                 recibir_cuentas_stock
             )
         ]
@@ -2180,32 +2402,72 @@ conv_stock = ConversationHandler(
     fallbacks=[]
 )
 
-app.add_handler(CommandHandler("start", start))
-app.add_handler(CommandHandler("stock", ver_stock))
-app.add_handler(CommandHandler("addstock", add_stock))
-app.add_handler(CommandHandler("vender", vender_stock))
-app.add_handler(CommandHandler("todo", todo))
-app.add_handler(CommandHandler("ver", ver))
-app.add_handler(CommandHandler("vencidas", vencidas))
-app.add_handler(CommandHandler("buscar", buscar))
-app.add_handler(CommandHandler("tipo", tipo))
-app.add_handler(CommandHandler("cuentas", cuentas))
-app.add_handler(CommandHandler("agregar", agregar))
-app.add_handler(CommandHandler("eliminar", eliminar))
-app.add_handler(CommandHandler("modificar", modificar))
-app.add_handler(CommandHandler("id", id))
+conv_venta_stock = ConversationHandler(
+    entry_points=[
+        CallbackQueryHandler(
+            iniciar_venta_stock_clic,
+            pattern="^vender_stk_"
+        )
+    ],
+    states={
+        VENTA_STOCK_CLIENTE: [
+            MessageHandler(
+                _chat_auth_filter & filters.TEXT & ~filters.COMMAND,
+                recibir_cliente_venta_stock
+            )
+        ],
+        VENTA_STOCK_DIAS: [
+            MessageHandler(
+                _chat_auth_filter & filters.TEXT & ~filters.COMMAND,
+                recibir_dias_venta_stock_texto
+            ),
+            CallbackQueryHandler(
+                recibir_dias_venta_stock_boton,
+                pattern="^vsdias_"
+            )
+        ]
+    },
+    fallbacks=[]
+)
+
+app.add_handler(CommandHandler("start", start, filters=_chat_auth_filter))
+app.add_handler(CommandHandler("stock", ver_stock, filters=_chat_auth_filter))
+app.add_handler(CommandHandler("addstock", add_stock, filters=_chat_auth_filter))
+app.add_handler(CommandHandler("vender", vender_stock, filters=_chat_auth_filter))
+app.add_handler(CommandHandler("todo", todo, filters=_chat_auth_filter))
+app.add_handler(CommandHandler("ver", ver, filters=_chat_auth_filter))
+app.add_handler(CommandHandler("vencidas", vencidas, filters=_chat_auth_filter))
+app.add_handler(CommandHandler("buscar", buscar, filters=_chat_auth_filter))
+app.add_handler(CommandHandler("tipo", tipo, filters=_chat_auth_filter))
+app.add_handler(CommandHandler("cuentas", cuentas, filters=_chat_auth_filter))
+app.add_handler(CommandHandler("agregar", agregar, filters=_chat_auth_filter))
+app.add_handler(CommandHandler("eliminar", eliminar, filters=_chat_auth_filter))
+app.add_handler(CommandHandler("modificar", modificar, filters=_chat_auth_filter))
+app.add_handler(CommandHandler("id", id, filters=_chat_auth_filter))
 
 app.add_handler(conv_agregar)
 app.add_handler(conv_modificar)
 app.add_handler(conv_stock)
+app.add_handler(conv_venta_stock)
 
 app.add_handler(
     CallbackQueryHandler(
-        botones
-    )
+        botones,
+        block=False
+    ),
+    group=1
 )
 
-app.add_handler(CommandHandler("probar", probar))
+# Bloquear callbacks de chats distintos a CHAT_ID en grupo -1
+async def _guard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not es_chat_autorizado(update):
+        await bloquear_no_autorizado(update, context)
+        raise ApplicationHandlerStop()
+
+from telegram.ext import ApplicationHandlerStop
+app.add_handler(CallbackQueryHandler(_guard_callback), group=-1)
+
+app.add_handler(CommandHandler("probar", probar, filters=_chat_auth_filter))
 
 print("✅ Bot corriendo...")
 app.run_polling()
