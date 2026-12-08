@@ -720,8 +720,11 @@ async def tipo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for _, row in resultados.iterrows():
 
         mensaje = (
+            f"🧾 {row['Factura']}\n"
             f"👤 {row['Cliente']}\n"
             f"📺 {row['Servicio']}\n"
+            f"📅 {row['Fecha_Vencimiento'].date()}\n"
+            f"⏳ {row['Alerta']}\n"
             f"🔑 {row['Cuenta']}\n"
         )
 
