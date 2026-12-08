@@ -26,8 +26,8 @@ nest_asyncio.apply()
 # CONFIG
 # =========================
 
-TOKEN = "7119344534:AAFqQFvCEvroXR2F_zHmYhPGlt7PdeMVqH8"
-CHAT_ID = 5504611412
+TOKEN = os.getenv("TOKEN", "7119344534:AAFqQFvCEvroXR2F_zHmYhPGlt7PdeMVqH8")
+CHAT_ID = int(os.getenv("CHAT_ID", "5504611412"))
 CSV_FILE = "/data/clientes.csv"
 
 # =========================
@@ -164,6 +164,36 @@ def leer_stock():
     df.columns = [str(col).strip() for col in df.columns]
     return df
 
+# Borrar automáticamente del stock cuentas que ya estén en algún cliente activo
+def limpiar_stock_cuentas_activas():
+    if not os.path.exists(STOCK_CSV) or not os.path.exists(CSV_FILE):
+        return 0
+
+    df_clientes = leer_datos()
+    if df_clientes.empty or "Cuenta" not in df_clientes.columns or "Dias_Restantes" not in df_clientes.columns:
+        return 0
+
+    activos = df_clientes[df_clientes["Dias_Restantes"] >= 0]
+    cuentas_activas = {
+        str(c).strip().lower()
+        for c in activos["Cuenta"].dropna()
+        if str(c).strip()
+    }
+    if not cuentas_activas:
+        return 0
+
+    df_stock = leer_stock()
+    if df_stock.empty or "Cuenta" not in df_stock.columns:
+        return 0
+
+    mask_borrar = df_stock["Cuenta"].astype(str).str.strip().str.lower().isin(cuentas_activas)
+    borradas = int(mask_borrar.sum())
+    if borradas > 0:
+        df_filtrado = df_stock[~mask_borrar]
+        df_filtrado.to_csv(STOCK_CSV, index=False, encoding="utf-8-sig")
+
+    return borradas
+
 # Generar ID de Stock incremental
 def generar_id_stock():
     df = leer_stock()
@@ -190,6 +220,7 @@ def generar_id_stock():
 
 # 1. Ver Stock disponible: /stock
 async def ver_stock(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    limpiar_stock_cuentas_activas()
     df = leer_stock()
     
     if df.empty:
@@ -243,6 +274,8 @@ async def add_stock(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "Disponible",
                 fecha_ingreso
             ])
+
+        limpiar_stock_cuentas_activas()
 
         await update.message.reply_text(
             f"✅ **Stock guardado correctamente**\n\n"
@@ -302,9 +335,13 @@ async def vender_stock(update: Update, context: ContextTypes.DEFAULT_TYPE):
             cuenta=row_stock["Cuenta"]
         )
 
-        # B. Marcar como vendido en stock.csv
-        df_stock.at[i, "Estado"] = "Vendido"
-        df_stock.to_csv(STOCK_CSV, index=False, encoding="utf-8-sig")
+        # B. Marcar como vendido en stock.csv y limpiar cuentas activas duplicadas
+        df_stock = leer_stock()
+        idx_vendido = df_stock[df_stock["ID_Stock"] == id_stock].index
+        if len(idx_vendido) > 0:
+            df_stock.at[idx_vendido[0], "Estado"] = "Vendido"
+            df_stock.to_csv(STOCK_CSV, index=False, encoding="utf-8-sig")
+        limpiar_stock_cuentas_activas()
 
         await update.message.reply_text(
             f"🎉 **¡VENTA REGISTRADA EXITOSAMENTE!**\n\n"
@@ -378,6 +415,8 @@ async def recibir_cuentas_stock(update: Update, context: ContextTypes.DEFAULT_TY
             agregadas += 1
         except Exception:
             errores += 1
+
+    limpiar_stock_cuentas_activas()
 
     # Mensaje de respuesta limpio sin errores de sintaxis
     mensaje_final = (
@@ -456,6 +495,8 @@ def guardar_cliente(
             servicio,
             cuenta
         ])
+
+    limpiar_stock_cuentas_activas()
 # =========================
 # OBTENER CHAT ID
 # =========================
@@ -1153,6 +1194,8 @@ async def modificar(update: Update, context: ContextTypes.DEFAULT_TYPE):
             encoding="utf-8-sig"
         )
 
+        limpiar_stock_cuentas_activas()
+
         await update.message.reply_text(
             f"✅ Factura modificada\n\n"
             f"🧾 {factura}"
@@ -1465,6 +1508,8 @@ async def guardar_modificacion(
         encoding="utf-8-sig"
     )
 
+    limpiar_stock_cuentas_activas()
+
     await update.message.reply_text(
         "✅ Cliente modificado correctamente\n\n"
         f"🧾 Factura: {factura}\n"
@@ -1553,6 +1598,8 @@ async def recibir_dias_modificar(
         index=False,
         encoding="utf-8-sig"
     )
+
+    limpiar_stock_cuentas_activas()
 
     fecha_vencimiento = (
         pd.Timestamp(fecha_hoy) +
@@ -1745,6 +1792,7 @@ async def botones(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if opcion == "menu_ver_stock":
+        limpiar_stock_cuentas_activas()
         df = leer_stock()
         if df.empty:
             await query.edit_message_text("📦 El stock está completamente vacío.")
