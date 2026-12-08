@@ -1803,17 +1803,24 @@ async def botones(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_text("❌ No hay cuentas disponibles para vender.")
             return
 
-        # Obtener la lista de servicios únicos que tienen stock disponible
-        servicios_unicos = disponibles["Servicio"].dropna().unique()
+        # Agrupar servicios sin importar mayúsculas o minúsculas
+        servicios_norm = disponibles["Servicio"].dropna().astype(str).str.strip()
+        claves_unicas = []
+        etiquetas_servicio = {}
+        for serv in servicios_norm:
+            clave = serv.lower()
+            if clave not in etiquetas_servicio:
+                claves_unicas.append(clave)
+                etiquetas_servicio[clave] = serv
 
         teclado = []
-        for serv in servicios_unicos:
-            # Contar cuántas cuentas hay de ese servicio
-            cantidad = len(disponibles[disponibles["Servicio"] == serv])
+        for clave in claves_unicas:
+            cantidad = int((servicios_norm.str.lower() == clave).sum())
+            etiqueta = etiquetas_servicio[clave]
             teclado.append([
                 InlineKeyboardButton(
-                    f"📺 {serv} ({cantidad} disponibles)",
-                    callback_data=f"stock_serv_{serv}"
+                    f"📺 {etiqueta} ({cantidad} disponibles)",
+                    callback_data=f"stock_serv_{clave}"
                 )
             ])
 
@@ -1825,18 +1832,22 @@ async def botones(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # Manejar la selección del servicio específico
+    # Manejar la selección del servicio específico (insensible a mayúsculas/minúsculas)
     if opcion.startswith("stock_serv_"):
-        servicio_elegido = opcion.replace("stock_serv_", "")
+        servicio_elegido = opcion.replace("stock_serv_", "").strip()
         
         df = leer_stock()
-        disponibles = df[(df["Estado"] == "Disponible") & (df["Servicio"].astype(str).str.lower() == servicio_elegido.lower())]
+        disponibles = df[
+            (df["Estado"] == "Disponible")
+            & (df["Servicio"].astype(str).str.strip().str.lower() == servicio_elegido.lower())
+        ]
 
         if disponibles.empty:
             await query.edit_message_text(f"❌ No hay cuentas disponibles para {servicio_elegido}.")
             return
 
-        mensaje = f"📦 **STOCK DE: {servicio_elegido.upper()}** 📦\n\n"
+        titulo_servicio = str(disponibles["Servicio"].iloc[0]).strip().upper()
+        mensaje = f"📦 **STOCK DE: {titulo_servicio}** 📦\n\n"
         
         for _, row in disponibles.iterrows():
             texto_item = (
