@@ -101,6 +101,18 @@ def formatear_mensaje_cliente(factura, nombre, fecha, dias, servicio, cuenta):
         f"📆 Vencimiento: {fecha_venc}"
     )
 
+def formatear_cuenta_compartida(cuenta, df):
+    cuenta_str = str(cuenta)
+    clave = cuenta_str.strip().lower()
+    if not clave or df.empty or "Cuenta" not in df.columns:
+        return cuenta_str
+    total_misma_cuenta = int(
+        (df["Cuenta"].astype(str).str.strip().str.lower() == clave).sum()
+    )
+    if total_misma_cuenta >= 2:
+        return f"{cuenta_str} ({total_misma_cuenta})"
+    return cuenta_str
+
 # =========================
 # CREAR CSV SI NO EXISTE
 # =========================
@@ -869,13 +881,14 @@ async def buscar(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     for _, row in resultados.iterrows():
 
+        cuenta_mostrada = formatear_cuenta_compartida(row["Cuenta"], df)
         mensaje = (
             f"🧾 {row['Factura']}\n"
             f"👤 {row['Cliente']}\n"
             f"📺 {row['Servicio']}\n"
             f"📅 {row['Fecha_Vencimiento'].date()}\n"
             f"⏳ {row['Alerta']}\n"
-            f"🔑 {row['Cuenta']}\n"
+            f"🔑 {cuenta_mostrada}\n"
         )
 
         await update.message.reply_text(mensaje)
@@ -911,13 +924,14 @@ async def tipo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     for _, row in resultados.iterrows():
 
+        cuenta_mostrada = formatear_cuenta_compartida(row["Cuenta"], df)
         mensaje = (
             f"🧾 {row['Factura']}\n"
             f"👤 {row['Cliente']}\n"
             f"📺 {row['Servicio']}\n"
             f"📅 {row['Fecha_Vencimiento'].date()}\n"
             f"⏳ {row['Alerta']}\n"
-            f"🔑 {row['Cuenta']}\n"
+            f"🔑 {cuenta_mostrada}\n"
         )
 
         await update.message.reply_text(mensaje)
